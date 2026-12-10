@@ -1,0 +1,193 @@
+name: Blazer - David APatch OTA
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to the rolling APatch feed from main
+        type: boolean
+        default: false
+  push:
+    branches: [codex/david-blazer-ota]
+    paths:
+      - .github/workflows/david-blazer.yaml
+      - .github/scripts/prepare_david_blazer.py
+      - .github/scripts/blazer_kpm.sh
+      - .github/scripts/prepare_stock_bbr.py
+      - .github/scripts/prepare_private_bbr.py
+      - .github/scripts/private_bbr_module.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blazer-ota-publisher
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'Artemis311/ota'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      builder: ${{ steps.source.outputs.builder }}
+      upstream_digest: ${{ steps.source.outputs.upstream_digest }}
+      profile: ${{ steps.source.outputs.profile }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Locate David's latest completed blazer OTA
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_PUBLISHED: ${{ github.event_name == 'schedule' || inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream=david568303/apatch-graphene
+          feed=rolling-ota-feed
+          gh api "repos/$upstream/releases/tags/$feed" > "$RUNNER_TEMP/upstream.json"
+          jq -er '
+            .assets as $assets
+            | [$assets[] | select(.state == "uploaded")
+              | select(.name | test("^blazer-ota_update-[0-9]{10}\\.zip$"))
+              | select(.digest | type == "string")
+              | . as $zip
+              | select(any($assets[]; .name == ($zip.name + ".sha256") and .state == "uploaded"))]
+            | max_by(.name)
+            | [.name, .digest] | @tsv
+          ' "$RUNNER_TEMP/upstream.json" > "$RUNNER_TEMP/upstream.tsv"
+          IFS=$'\t' read -r asset digest < "$RUNNER_TEMP/upstream.tsv"
+          [[ "$asset" =~ ^blazer-ota_update-([0-9]{10})\.zip$ ]]
+          version="${BASH_REMATCH[1]}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          builder=$(git ls-remote "https://github.com/$upstream.git" refs/heads/main | cut -f1)
+          [[ "$builder" =~ ^[0-9a-f]{40}$ ]]
+          profile=$(sha256sum .github/workflows/david-blazer.yaml \
+            .github/scripts/{prepare_david_blazer.py,blazer_kpm.sh,prepare_stock_bbr.py,prepare_private_bbr.py,private_bbr_module.py} \
+            avb_pkmd.bin | sha256sum | cut -d' ' -f1)
+          build=true
+          if [[ "$CHECK_PUBLISHED" == 'true' ]] &&
+             gh release download "$feed" --repo "$GITHUB_REPOSITORY" \
+               --pattern 'blazer-build.json' --output "$RUNNER_TEMP/previous.json" 2>/dev/null; then
+            previous=$(jq -er '.version | select(test("^[0-9]{10}$"))' "$RUNNER_TEMP/previous.json")
+            if [[ "$previous" > "$version" ]]; then
+              echo "David's feed is older than our published OTA; keeping $previous."
+              build=false
+            elif jq -e --arg version "$version" --arg digest "$digest" --arg profile "$profile" \
+              '.version == $version and .upstream_digest == $digest and .profile == $profile' \
+              "$RUNNER_TEMP/previous.json" >/dev/null; then
+              echo "The same David OTA and local profile are already published."
+              build=false
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "builder=$builder"
+            echo "upstream_digest=$digest"
+            echo "profile=$profile"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: builder
+    env:
+      DEVICE_ID: blazer
+      OTA_VERSION: ${{ needs.plan.outputs.version }}
+      DAVID_COMMIT: ${{ needs.plan.outputs.builder }}
+      DAVID_DIGEST: ${{ needs.plan.outputs.upstream_digest }}
+      LOCAL_PROFILE: ${{ needs.plan.outputs.profile }}
+      GITHUB_REPO: ${{ github.repository }}
+      OTA_SCRIPTS: ${{ github.workspace }}/ota/.github/scripts
+      SKIP_ROOTLESS: 'true'
+      SKIP_MODULES: 'true'
+      SKIP_CLEANUP: 'true'
+      FORCE_BUILD: 'true'
+      PUBLISH: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ota
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: david568303/apatch-graphene
+          ref: ${{ needs.plan.outputs.builder }}
+          path: builder
+          persist-credentials: false
+      - name: Prepare David's builder and install Updater overlay tools
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$DAVID_COMMIT"
+          python3 "$OTA_SCRIPTS/prepare_david_blazer.py" .
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends aapt apksigner libandroid-23-java
+      - name: Build and verify with the Artemis311 signing keys
+        env:
+          KEY_AVB_BASE64: ${{ secrets.KEY_AVB_BASE64 }}
+          KEY_OTA_BASE64: ${{ secrets.KEY_OTA_BASE64 }}
+          CERT_OTA_BASE64: ${{ secrets.CERT_OTA_BASE64 }}
+          PASSPHRASE_AVB: ${{ secrets.PASSPHRASE_AVB }}
+          PASSPHRASE_OTA: ${{ secrets.PASSPHRASE_OTA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f -- .tmp/avb.key .tmp/ota.key' EXIT
+          source rooted-ota.blazer.sh
+          checkMandatoryVariable KEY_AVB_BASE64 KEY_OTA_BASE64 CERT_OTA_BASE64 PASSPHRASE_AVB PASSPHRASE_OTA
+          createRootedOta
+          openssl pkey -in "$KEY_AVB" -passin env:PASSPHRASE_AVB -pubout -out .tmp/avb-public.pem
+          .tmp/avbroot key encode-avb --public-key .tmp/avb-public.pem -o .tmp/avb-pkmd.bin
+          cmp .tmp/avb-pkmd.bin ../ota/avb_pkmd.bin
+          zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
+          .tmp/avbroot ota verify --input "$zip" --cert-ota "$CERT_OTA" --public-key-avb .tmp/avb-pkmd.bin
+          jq -n --arg version "$OTA_VERSION" --arg builder "$DAVID_COMMIT" \
+            --arg upstream_digest "$DAVID_DIGEST" --arg profile "$LOCAL_PROFILE" \
+            --arg apatch "$APATCH_VERSION" --arg kernelpatch "$KERNELPATCH_COMMIT" \
+            --arg sha256 "$(sha256sum "$zip" | cut -d' ' -f1)" \
+            --slurpfile bbr .tmp/private-bbr/BBR-PROFILE.json \
+            '{version:$version,builder:$builder,upstream_digest:$upstream_digest,profile:$profile,
+              apatch:$apatch,kernelpatch:$kernelpatch,sha256:$sha256,
+              kpm:"selinux_magisk_access_filter",bbr:$bbr[0]}' > "$PATCHED_DIR/blazer-build.json"
+      - name: Attach verified test OTA
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blazer-apatch-${{ needs.plan.outputs.version }}
+          path: |
+            builder/.tmp/patched/*.zip
+            builder/.tmp/patched/blazer-build.json
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Publish the native Updater feed
+        if: env.PUBLISH == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source rooted-ota.blazer.sh
+          CERT_OTA=.tmp/ota.crt
+          POTENTIAL_ASSETS[apatch]="$DEVICE_ID-ota_update-$OTA_VERSION.zip"
+          verifyReleaseCandidate "$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
+          (cd "$PATCHED_DIR" && sha256sum "${POTENTIAL_ASSETS[apatch]}" > "${POTENTIAL_ASSETS[apatch]}.sha256")
+          writeUpdaterMetadata "$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
+          RELEASE_ID=$(ensureRelease "$FEED_TAG")
+          publishDeviceTo "$RELEASE_ID" "${POTENTIAL_ASSETS[apatch]}"
+          gh release upload "$FEED_TAG" "$PATCHED_DIR/blazer-build.json" --repo "$GITHUB_REPO" --clobber
