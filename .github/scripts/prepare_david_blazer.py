@@ -22,7 +22,7 @@ def adapt(text):
         (
             '    mv kernel kernel.ori\n',
             '    mv kernel kernel.ori\n'
-            '    python3 "$OTA_SCRIPTS/prepare_stock_bbr.py" kernel.ori ./kptools ../private-bbr\n',
+            '    python3 "$OTA_SCRIPTS/prepare_stock_bbr.py" kernel.ori "$PWD/kptools" ../private-bbr\n',
         ),
         (
             '    ./kptools -p -i kernel.ori -k kpimg -o kernel 2>&1 | tee kptools-patch.log\n',
