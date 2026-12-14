@@ -1,16 +1,8 @@
 name: Artemis blazer - manual OTA signing
 on:
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Reviewed release tag in Artemis311/Artemis-blazer
-        type: string
-        required: true
-      sha256:
-        description: Independently checked SHA256 of blazer-full.zip
-        type: string
-        required: true
 permissions:
+  actions: read
   contents: read
 jobs:
   sign:
@@ -20,14 +12,19 @@ jobs:
     steps:
       - name: Fetch pinned tools and check the full OTA before using secrets
         env:
-          TAG: ${{ inputs.tag }}
-          DIGEST: ${{ inputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,70}$ ]]
-          [[ "$DIGEST" =~ ^[0-9a-fA-F]{64}$ ]]
-          curl -fsSL --retry 3 "https://github.com/Artemis311/Artemis-blazer/releases/download/$TAG/blazer-full.zip" -o source.zip
-          echo "$DIGEST  source.zip" | sha256sum -c -
+          gh api repos/Artemis311/Artemis-blazer/actions/artifacts/16821355104/zip > parts.zip
+          echo '26dae352979852079fad278f1a0f60e75e6920db6d6b90606dbecb05c40c4845  parts.zip' | sha256sum -c -
+          mkdir parts
+          unzip -j parts.zip boot.img vendor_kernel_boot.img vendor_dlkm.img system_dlkm.img -d parts
+          echo '5ff1b019f917ece7fcbd975d27c794ec9b4d804c177d1b12efec97fb0d1c147a  parts/boot.img' | sha256sum -c -
+          echo 'b1e4167c8981b24bb76281fb08eb77703170fbf8e042ad9f5249d43e3743b292  parts/system_dlkm.img' | sha256sum -c -
+          echo '663cfc1ec03eb8479a413732d2cc9b4660220efdf50d00eb97293bdd86300cb6  parts/vendor_dlkm.img' | sha256sum -c -
+          echo 'd4a450ce71fb29a28f54bc308e2ee5d206a2eaa2519d221497e921b9efc3f3b5  parts/vendor_kernel_boot.img' | sha256sum -c -
+          curl -fsSL --retry 3 https://github.com/mgiganto/msg-GrapheneOS/releases/download/2026120600/blazer-ota_update-2026120600-user-rooted.zip -o source.zip
+          echo '63f08ba4ec8ae6be3845aa6be866adf3d565b0499dabb2968f3876077018d809  source.zip' | sha256sum -c -
           unzip -p source.zip META-INF/com/android/metadata > metadata.txt
           grep -Fxq 'pre-device=blazer' metadata.txt
           grep -Fxq 'ota-type=AB' metadata.txt
@@ -61,14 +58,18 @@ jobs:
           ./avbroot key encode-avb --key "$keys/avb.key" --pass-env-var PASS_AVB -o feed/avb_pkmd.bin
           echo '3e7e6a648fa1aeea1a2eceae238c78564b738bffc8a7896953c1927d0d8cd01e  feed/avb_pkmd.bin' | sha256sum -c -
           ./avbroot ota patch --rootless --input source.zip --output feed/blazer.zip \
+            --replace boot parts/boot.img --replace vendor_kernel_boot parts/vendor_kernel_boot.img \
+            --replace system_dlkm parts/system_dlkm.img --replace vendor_dlkm parts/vendor_dlkm.img \
             --key-avb "$keys/avb.key" --pass-avb-env-var PASS_AVB \
             --key-ota "$keys/ota.key" --pass-ota-env-var PASS_OTA --cert-ota "$keys/ota.crt"
-          ./avbroot ota verify --input feed/blazer.zip --public-key-avb feed/avb_pkmd.bin --cert-ota "$keys/ota.crt"
+          ./avbroot ota verify --fail-if-missing --input feed/blazer.zip --public-key-avb feed/avb_pkmd.bin --cert-ota "$keys/ota.crt"
           ./custota-tool gen-csig -i feed/blazer.zip --key "$keys/ota.key" --cert "$keys/ota.crt" --passphrase-env-var PASS_OTA
           ./custota-tool show-csig -i feed/blazer.zip.csig -c "$keys/ota.crt" -r > /dev/null
           ./custota-tool gen-update-info -f feed/blazer.json -l blazer.zip
+          ./avbroot ota extract -i feed/blazer.zip -p boot -p vendor_kernel_boot -p vendor_dlkm -p system_dlkm -d check
+          for p in parts/*.img; do cmp "$p" "check/${p##*/}"; done
           cp "$keys/ota.crt" feed/ota.crt
-          (cd feed && sha256sum blazer.zip blazer.zip.csig blazer.json ota.crt avb_pkmd.bin > SHA256SUMS)
+          (cd feed && sha256sum blazer.zip blazer.zip.csig blazer.json ota.crt avb_pkmd.bin | tee SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: artemis-blazer-verified
