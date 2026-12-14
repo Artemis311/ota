@@ -1,0 +1,78 @@
+name: Artemis blazer - manual OTA signing
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Reviewed release tag in Artemis311/Artemis-blazer
+        type: string
+        required: true
+      sha256:
+        description: Independently checked SHA256 of blazer-full.zip
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  sign:
+    if: github.repository == 'Artemis311/ota' && github.ref == 'refs/heads/main' && github.actor == 'Artemis311' && github.triggering_actor == 'Artemis311'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Fetch pinned tools and check the full OTA before using secrets
+        env:
+          TAG: ${{ inputs.tag }}
+          DIGEST: ${{ inputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,70}$ ]]
+          [[ "$DIGEST" =~ ^[0-9a-fA-F]{64}$ ]]
+          curl -fsSL --retry 3 "https://github.com/Artemis311/Artemis-blazer/releases/download/$TAG/blazer-full.zip" -o source.zip
+          echo "$DIGEST  source.zip" | sha256sum -c -
+          unzip -p source.zip META-INF/com/android/metadata > metadata.txt
+          grep -Fxq 'pre-device=blazer' metadata.txt
+          grep -Fxq 'ota-type=AB' metadata.txt
+          grep -Eq '^post-build=[^/]*/blazer/blazer:' metadata.txt
+          if grep -Eq '^(pre-build|pre-build-incremental|ota-downgrade|ota-wipe)=' metadata.txt; then exit 1; fi
+          curl -fsSL --retry 3 https://github.com/chenxiaolong/avbroot/releases/download/v3.34.1/avbroot-3.34.1-x86_64-unknown-linux-gnu.zip -o avb.zip
+          curl -fsSL --retry 3 https://github.com/chenxiaolong/Custota/releases/download/v6.12/custota-tool-6.12-x86_64-unknown-linux-gnu.zip -o tool.zip
+          echo 'b1740ebf92d503cf2e81ca443afa4b615fb97ec365e170b71791ed72d9e559f8  avb.zip' | sha256sum -c -
+          echo '06f61989e6b9f63ea8a862fbb940cffa09b7ccb78b259bd517a6bca3a57edc73  tool.zip' | sha256sum -c -
+          unzip -j avb.zip avbroot
+          unzip -j tool.zip custota-tool
+          chmod 755 avbroot custota-tool
+          ./avbroot ota verify --input source.zip
+      - name: Sign, verify AVB and OTA, generate Custota feed
+        env:
+          AVB: ${{ secrets.KEY_AVB_BASE64 }}
+          OTA: ${{ secrets.KEY_OTA_BASE64 }}
+          CERT: ${{ secrets.CERT_OTA_BASE64 }}
+          PASS_AVB: ${{ secrets.PASSPHRASE_AVB }}
+          PASS_OTA: ${{ secrets.PASSPHRASE_OTA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys=$(mktemp -d "$RUNNER_TEMP/keys.XXXXXXXX")
+          trap 'rm -f -- "$keys/avb.key" "$keys/ota.key" "$keys/ota.crt"' EXIT
+          printf %s "${AVB:?}" | base64 -d > "$keys/avb.key"
+          printf %s "${OTA:?}" | base64 -d > "$keys/ota.key"
+          printf %s "${CERT:?}" | base64 -d > "$keys/ota.crt"
+          unset AVB OTA CERT
+          mkdir feed
+          ./avbroot key encode-avb --key "$keys/avb.key" --pass-env-var PASS_AVB -o feed/avb_pkmd.bin
+          echo '3e7e6a648fa1aeea1a2eceae238c78564b738bffc8a7896953c1927d0d8cd01e  feed/avb_pkmd.bin' | sha256sum -c -
+          ./avbroot ota patch --rootless --input source.zip --output feed/blazer.zip \
+            --key-avb "$keys/avb.key" --pass-avb-env-var PASS_AVB \
+            --key-ota "$keys/ota.key" --pass-ota-env-var PASS_OTA --cert-ota "$keys/ota.crt"
+          ./avbroot ota verify --input feed/blazer.zip --public-key-avb feed/avb_pkmd.bin --cert-ota "$keys/ota.crt"
+          ./custota-tool gen-csig -i feed/blazer.zip --key "$keys/ota.key" --cert "$keys/ota.crt" --passphrase-env-var PASS_OTA
+          ./custota-tool show-csig -i feed/blazer.zip.csig -c "$keys/ota.crt" -r > /dev/null
+          ./custota-tool gen-update-info -f feed/blazer.json -l blazer.zip
+          cp "$keys/ota.crt" feed/ota.crt
+          (cd feed && sha256sum blazer.zip blazer.zip.csig blazer.json ota.crt avb_pkmd.bin > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: artemis-blazer-verified
+          path: feed/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
