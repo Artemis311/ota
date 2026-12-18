@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [codex/david-blazer-ota]
+    branches: [main, codex/david-blazer-ota]
     paths:
       - .github/workflows/david-blazer.yaml
       - .github/scripts/prepare_david_blazer.py
@@ -45,7 +45,7 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          CHECK_PUBLISHED: ${{ github.event_name == 'schedule' || inputs.publish }}
+          CHECK_PUBLISHED: ${{ github.event_name == 'schedule' || github.event_name == 'push' || inputs.publish }}
         shell: bash
         run: |
           set -euo pipefail
@@ -73,7 +73,7 @@ jobs:
             avb_pkmd.bin | sha256sum | cut -d' ' -f1)
           build=true
           if [[ "$CHECK_PUBLISHED" == 'true' ]] &&
-             gh release download "$feed" --repo "$GITHUB_REPOSITORY" \
+             gh release download custota-apatch --repo "$GITHUB_REPOSITORY" \
                --pattern 'blazer-build.json' --output "$RUNNER_TEMP/previous.json" 2>/dev/null; then
             previous=$(jq -er '.version | select(test("^[0-9]{10}$"))' "$RUNNER_TEMP/previous.json")
             if [[ "$previous" > "$version" ]]; then
@@ -117,7 +117,7 @@ jobs:
       SKIP_MODULES: 'true'
       SKIP_CLEANUP: 'true'
       FORCE_BUILD: 'true'
-      PUBLISH: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish) }}
+      PUBLISH: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'push' || inputs.publish) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -129,13 +129,43 @@ jobs:
           ref: ${{ needs.plan.outputs.builder }}
           path: builder
           persist-credentials: false
-      - name: Prepare David's builder and install Updater overlay tools
+      - name: Prepare APatch with signed Custota 6.12
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$DAVID_COMMIT"
           python3 "$OTA_SCRIPTS/prepare_david_blazer.py" .
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends aapt apksigner libandroid-23-java
+          curl -fsSL --retry 3 https://github.com/chenxiaolong/Custota/releases/download/v6.12/custota-tool-6.12-x86_64-unknown-linux-gnu.zip -o tool.zip
+          echo '06f61989e6b9f63ea8a862fbb940cffa09b7ccb78b259bd517a6bca3a57edc73  tool.zip' | sha256sum -c -
+          unzip -j tool.zip custota-tool
+          chmod 755 custota-tool
+          python3 - <<'PY'
+          from pathlib import Path
+          script = Path('rooted-ota.blazer.sh')
+          s = script.read_text()
+          def replace(old, new):
+              global s
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+          replace('CUSTOTA_VERSION=6.7', 'CUSTOTA_VERSION=6.12')
+          replace('        args+=("--module-updater-overlay" ".tmp/updater-overlay.apk")',
+                  '        args+=("--module-custota" ".tmp/custota.zip")')
+          replace('    buildUpdaterOverlay\n', '')
+          replace("    registerPatchModule 'updater_overlay.py' 'UpdaterOverlayModule'\n", '')
+          replace('    "Only in $dir/patched/product/fs_tree/overlay: UpdaterOverlay.apk"',
+                  '''    "Only in $dir/patched/system/fs_tree/system/priv-app: com.chiller3.custota"
+              "Only in $dir/patched/system/fs_tree/system/etc/permissions: privapp-permissions-com.chiller3.custota.xml"
+              "Only in $dir/patched/system/fs_tree/system/etc/sysconfig: config-com.chiller3.custota.xml"
+              "Files $dir/stock/system/fs_tree/system/etc/selinux/plat_seapp_contexts and $dir/patched/system/fs_tree/system/etc/selinux/plat_seapp_contexts differ"''')
+          replace('  cmp "$dir/patched/product/fs_tree/overlay/UpdaterOverlay.apk" .tmp/updater-overlay.apk',
+                  '''  local item
+            for item in system/priv-app/com.chiller3.custota/app-release.apk system/etc/permissions/privapp-permissions-com.chiller3.custota.xml system/etc/sysconfig/config-com.chiller3.custota.xml; do
+              unzip -p .tmp/custota.zip "$item" | cmp - "$dir/patched/system/fs_tree/$item"
+            done
+            { cat "$dir/stock/system/fs_tree/system/etc/selinux/plat_seapp_contexts"; unzip -p .tmp/custota.zip plat_seapp_contexts; echo; } | cmp - "$dir/patched/system/fs_tree/system/etc/selinux/plat_seapp_contexts"''')
+          replace('  base642key\n\n  if [[ "${POTENTIAL_ASSETS', '  echo "4e6ce29ea554f70f5f465e61dc1d4fa00735637571fa99cc25f9b97fdaabd66e  .tmp/custota.zip" | sha256sum -c -\n  base642key\n\n  if [[ "${POTENTIAL_ASSETS')
+          script.write_text(s)
+          PY
+          bash -n rooted-ota.blazer.sh
       - name: Build and verify with the Artemis311 signing keys
         env:
           KEY_AVB_BASE64: ${{ secrets.KEY_AVB_BASE64 }}
@@ -155,6 +185,9 @@ jobs:
           cmp .tmp/avb-pkmd.bin ../ota/avb_pkmd.bin
           zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
           .tmp/avbroot ota verify --input "$zip" --cert-ota "$CERT_OTA" --public-key-avb .tmp/avb-pkmd.bin
+          ./custota-tool gen-csig -i "$zip" --key "$KEY_OTA" --cert "$CERT_OTA" --passphrase-env-var PASSPHRASE_OTA
+          ./custota-tool show-csig -i "$zip.csig" -c "$CERT_OTA" -r >/dev/null
+          ./custota-tool gen-update-info -f "$PATCHED_DIR/blazer.json" -l "https://github.com/$GITHUB_REPO/releases/download/custota-apatch/${zip##*/}"
           jq -n --arg version "$OTA_VERSION" --arg builder "$DAVID_COMMIT" \
             --arg upstream_digest "$DAVID_DIGEST" --arg profile "$LOCAL_PROFILE" \
             --arg apatch "$APATCH_VERSION" --arg kernelpatch "$KERNELPATCH_COMMIT" \
@@ -169,13 +202,14 @@ jobs:
         with:
           name: blazer-apatch-${{ needs.plan.outputs.version }}
           path: |
-            builder/.tmp/patched/*.zip
+            builder/.tmp/patched/*.zip*
+            builder/.tmp/patched/blazer.json
             builder/.tmp/patched/blazer-build.json
           include-hidden-files: true
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
-      - name: Publish the native Updater feed
+      - name: Publish verified Custota release and update the APatch channel
         if: env.PUBLISH == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -187,7 +221,11 @@ jobs:
           POTENTIAL_ASSETS[apatch]="$DEVICE_ID-ota_update-$OTA_VERSION.zip"
           verifyReleaseCandidate "$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
           (cd "$PATCHED_DIR" && sha256sum "${POTENTIAL_ASSETS[apatch]}" > "${POTENTIAL_ASSETS[apatch]}.sha256")
-          writeUpdaterMetadata "$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
-          RELEASE_ID=$(ensureRelease "$FEED_TAG")
-          publishDeviceTo "$RELEASE_ID" "${POTENTIAL_ASSETS[apatch]}"
-          gh release upload "$FEED_TAG" "$PATCHED_DIR/blazer-build.json" --repo "$GITHUB_REPO" --clobber
+          gh release view custota-apatch -R "$GITHUB_REPO" >/dev/null 2>&1 ||
+            gh release create custota-apatch -R "$GITHUB_REPO" --latest=false --title 'Blazer APatch + Custota' --notes 'Signed full updates for blazer with Custota 6.12.'
+          zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
+          gh release upload custota-apatch "$zip" "$zip.csig" "$zip.sha256" "$PATCHED_DIR/blazer.json" -R "$GITHUB_REPO" --clobber
+          endpoint="repos/$GITHUB_REPO/contents/apatch/blazer.json"
+          old=$(gh api "$endpoint?ref=gh-pages" --jq .sha)
+          gh api -X PUT "$endpoint" -f branch=gh-pages -f sha="$old" -f message="Update Custota for blazer $OTA_VERSION" -f content="$(base64 -w0 "$PATCHED_DIR/blazer.json")"
+          gh release upload custota-apatch "$PATCHED_DIR/blazer-build.json" -R "$GITHUB_REPO" --clobber
