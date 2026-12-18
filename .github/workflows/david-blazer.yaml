@@ -208,14 +208,11 @@ jobs:
           echo "$MANAGER_SHA  .tmp/apatch-manager.apk" | sha256sum -c -
           sdk=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           "$sdk/apksigner" verify --print-certs .tmp/apatch-manager.apk | tee manager-cert.txt
-          grep -Fx 'Signer #1 certificate SHA-256 digest: d71dadc0ca07bdf594383bfb2a445134a07339f12a27044a1b326981acf5f319' manager-cert.txt
+          signer=$(awk '/certificate SHA-256 digest:/ {print $NF}' manager-cert.txt | sort -u)
+          [[ "$signer" == d71dadc0ca07bdf594383bfb2a445134a07339f12a27044a1b326981acf5f319 ]]
           "$sdk/aapt2" dump badging .tmp/apatch-manager.apk > manager-info.txt
           head -1 manager-info.txt
           grep -F "package: name='me.bmax.apatch' versionCode='$APATCH_VERSION'" manager-info.txt
-          openssl pkey -in "$KEY_AVB" -passin env:PASSPHRASE_AVB -pubout -out .tmp/avb-public.pem
-          .tmp/avbroot key encode-avb --public-key .tmp/avb-public.pem -o .tmp/avb-pkmd.bin
-          cmp .tmp/avb-pkmd.bin ../ota/avb_pkmd.bin
-          zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
       - name: Build and verify with the Artemis311 signing keys
         env:
           KEY_AVB_BASE64: ${{ secrets.KEY_AVB_BASE64 }}
@@ -232,6 +229,10 @@ jobs:
           createRootedOta
           [[ "$APATCH_MANAGER_SHA256" == "$MANAGER_SHA" ]]
           echo "$MANAGER_SHA  .tmp/apatch-manager.apk" | sha256sum -c -
+          openssl pkey -in "$KEY_AVB" -passin env:PASSPHRASE_AVB -pubout -out .tmp/avb-public.pem
+          .tmp/avbroot key encode-avb --public-key .tmp/avb-public.pem -o .tmp/avb-pkmd.bin
+          cmp .tmp/avb-pkmd.bin ../ota/avb_pkmd.bin
+          zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
           asset="blazer-$OTA_VERSION-$APATCH_VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
           mv "$zip" "$PATCHED_DIR/$asset"
           zip="$PATCHED_DIR/$asset"
