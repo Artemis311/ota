@@ -37,6 +37,8 @@ jobs:
       upstream_digest: ${{ steps.source.outputs.upstream_digest }}
       profile: ${{ steps.source.outputs.profile }}
       build: ${{ steps.source.outputs.build }}
+      apatch: ${{ steps.source.outputs.apatch }}
+      manager: ${{ steps.source.outputs.manager }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,26 +68,48 @@ jobs:
           [[ "$asset" =~ ^blazer-ota_update-([0-9]{10})\.zip$ ]]
           version="${BASH_REMATCH[1]}"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          builder=$(git ls-remote "https://github.com/$upstream.git" refs/heads/main | cut -f1)
-          [[ "$builder" =~ ^[0-9a-f]{40}$ ]]
+          # Only the reviewed builder revision runs with signing keys.
+          builder=8b24d0a125ded042e0426899f18b4e9e8970d533
+          head=$(git ls-remote "https://github.com/$upstream.git" refs/heads/main | cut -f1)
+          [[ "$head" == "$builder" ]] || echo "::warning::Review upstream builder $head before changing the signing job."
+          gh api repos/bmax121/APatch/releases/latest > "$RUNNER_TEMP/manager.json"
+          apatch=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | select(test("^[1-9][0-9]{4,8}$"))' "$RUNNER_TEMP/manager.json")
+          manager=$(jq -er --arg v "$apatch" '
+            [.assets[] | select(.state=="uploaded" and (.name | startswith("APatch_"+$v+"_") and endswith("-release-signed.apk")))]
+            | select(length==1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")' "$RUNNER_TEMP/manager.json")
+          echo "apatch=$apatch" >> "$GITHUB_OUTPUT"
+          echo "manager=$manager" >> "$GITHUB_OUTPUT"
+          echo "blazer $version / stable APatch $apatch / builder $builder" >> "$GITHUB_STEP_SUMMARY"
           profile=$(sha256sum .github/workflows/david-blazer.yaml \
             .github/scripts/{prepare_david_blazer.py,blazer_kpm.sh,prepare_stock_bbr.py,prepare_private_bbr.py,private_bbr_module.py} \
             avb_pkmd.bin | sha256sum | cut -d' ' -f1)
           build=true
-          if [[ "$CHECK_PUBLISHED" == 'true' ]] &&
-             gh release download custota-apatch --repo "$GITHUB_REPOSITORY" \
-               --pattern 'blazer-build.json' --output "$RUNNER_TEMP/previous.json" 2>/dev/null; then
-            previous=$(jq -er '.version | select(test("^[0-9]{10}$"))' "$RUNNER_TEMP/previous.json")
-            if [[ "$previous" > "$version" ]]; then
-              echo "David's feed is older than our published OTA; keeping $previous."
-              build=false
-            elif jq -e --arg version "$version" --arg digest "$digest" --arg profile "$profile" \
-              '.version == $version and .upstream_digest == $digest and .profile == $profile' \
-              "$RUNNER_TEMP/previous.json" >/dev/null; then
-              echo "The same David OTA and local profile are already published."
-              build=false
+          if [[ "$CHECK_PUBLISHED" == 'true' ]]; then
+            prev="$RUNNER_TEMP/previous.json"
+            gh release download custota-apatch -R "$GITHUB_REPOSITORY" -p blazer-build.json -O "$prev"
+            previous=$(jq -er '.version | select(test("^[0-9]{10}$"))' "$prev")
+            old_apatch=$(jq -er '.apatch | select(test("^[1-9][0-9]{4,8}$"))' "$prev")
+            if [[ "$previous" > "$version" ]] || (( old_apatch > apatch )); then
+              echo "::error::Refusing rollback from $previous / APatch $old_apatch"
+              exit 1
+            fi
+            if jq -e --arg v "$version" --arg d "$digest" --arg p "$profile" --arg a "$apatch" --arg m "$manager" '
+              .version==$v and .upstream_digest==$d and .profile==$p and .apatch==$a and .manager_sha256==$m' "$prev" >/dev/null; then
+              asset=$(jq -er '.asset | select(test("^blazer-[0-9-]+[.]zip$"))' "$prev")
+              sha=$(jq -er '.sha256' "$prev")
+              base="https://github.com/$GITHUB_REPOSITORY/releases/download/custota-apatch"
+              gh api "repos/$GITHUB_REPOSITORY/releases/tags/custota-apatch" > "$RUNNER_TEMP/assets.json"
+              if jq -e --arg f "$asset" --arg h "sha256:$sha" '
+                  [.assets[] | select(.state=="uploaded")] |
+                  any(.[]; .name==$f and .digest==$h) and any(.[]; .name==($f+".csig")) and any(.[]; .name==($f+".sha256"))' "$RUNNER_TEMP/assets.json" >/dev/null &&
+                 curl -fsSL --retry 3 "$base/blazer.json" | jq -e --arg u "$base/$asset" '.full.location_ota==$u and .full.location_csig==($u+".csig")' >/dev/null; then
+                build=false
+              else
+                echo "::warning::Incomplete Custota release. Rebuilding."
+              fi
             fi
           fi
+          echo "Build required: $build" >> "$GITHUB_STEP_SUMMARY"
           {
             echo "version=$version"
             echo "builder=$builder"
@@ -107,6 +131,9 @@ jobs:
         working-directory: builder
     env:
       DEVICE_ID: blazer
+      APATCH_VERSION: ${{ needs.plan.outputs.apatch }}
+      MANAGER_SHA: ${{ needs.plan.outputs.manager }}
+      APATCH_PREINSTALL_MANAGER: 'true'
       OTA_VERSION: ${{ needs.plan.outputs.version }}
       DAVID_COMMIT: ${{ needs.plan.outputs.builder }}
       DAVID_DIGEST: ${{ needs.plan.outputs.upstream_digest }}
@@ -152,12 +179,14 @@ jobs:
           replace('    buildUpdaterOverlay\n', '')
           replace("    registerPatchModule 'updater_overlay.py' 'UpdaterOverlayModule'\n", '')
           replace('    "Only in $dir/patched/product/fs_tree/overlay: UpdaterOverlay.apk"',
-                  '''    "Only in $dir/patched/system/fs_tree/system/priv-app: com.chiller3.custota"
+                  '''    "Only in $dir/patched/system/fs_tree/system/app: APatchManager"
+              "Only in $dir/patched/system/fs_tree/system/priv-app: com.chiller3.custota"
               "Only in $dir/patched/system/fs_tree/system/etc/permissions: privapp-permissions-com.chiller3.custota.xml"
               "Only in $dir/patched/system/fs_tree/system/etc/sysconfig: config-com.chiller3.custota.xml"
               "Files $dir/stock/system/fs_tree/system/etc/selinux/plat_seapp_contexts and $dir/patched/system/fs_tree/system/etc/selinux/plat_seapp_contexts differ"''')
           replace('  cmp "$dir/patched/product/fs_tree/overlay/UpdaterOverlay.apk" .tmp/updater-overlay.apk',
-                  '''  local item
+                  '''  cmp .tmp/apatch-manager.apk "$dir/patched/system/fs_tree/system/app/APatchManager/APatchManager.apk"
+            local item
             for item in system/priv-app/com.chiller3.custota/app-release.apk system/etc/permissions/privapp-permissions-com.chiller3.custota.xml system/etc/sysconfig/config-com.chiller3.custota.xml; do
               unzip -p .tmp/custota.zip "$item" | cmp - "$dir/patched/system/fs_tree/$item"
             done
@@ -166,6 +195,23 @@ jobs:
           script.write_text(s)
           PY
           bash -n rooted-ota.blazer.sh
+      - name: Verify the official manager before signing
+        run: |
+          set -euo pipefail
+          source rooted-ota.blazer.sh
+          mkdir -p .tmp
+          resolveAPatchRelease
+          [[ "$APATCH_MANAGER_SHA256" == "$MANAGER_SHA" ]]
+          downloadVerifiedFile .tmp/apatch-manager.apk "$APATCH_MANAGER_URL" "$MANAGER_SHA"
+          sdk=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$sdk/apksigner" verify --print-certs .tmp/apatch-manager.apk > manager-cert.txt
+          grep -Fx 'Signer #1 certificate SHA-256 digest: d71dadc0ca07bdf594383bfb2a445134a07339f12a27044a1b326981acf5f319' manager-cert.txt
+          "$sdk/aapt2" dump badging .tmp/apatch-manager.apk > manager-info.txt
+          grep -F "package: name='me.bmax.apatch' versionCode='$APATCH_VERSION'" manager-info.txt
+          openssl pkey -in "$KEY_AVB" -passin env:PASSPHRASE_AVB -pubout -out .tmp/avb-public.pem
+          .tmp/avbroot key encode-avb --public-key .tmp/avb-public.pem -o .tmp/avb-pkmd.bin
+          cmp .tmp/avb-pkmd.bin ../ota/avb_pkmd.bin
+          zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
       - name: Build and verify with the Artemis311 signing keys
         env:
           KEY_AVB_BASE64: ${{ secrets.KEY_AVB_BASE64 }}
@@ -180,21 +226,22 @@ jobs:
           source rooted-ota.blazer.sh
           checkMandatoryVariable KEY_AVB_BASE64 KEY_OTA_BASE64 CERT_OTA_BASE64 PASSPHRASE_AVB PASSPHRASE_OTA
           createRootedOta
-          openssl pkey -in "$KEY_AVB" -passin env:PASSPHRASE_AVB -pubout -out .tmp/avb-public.pem
-          .tmp/avbroot key encode-avb --public-key .tmp/avb-public.pem -o .tmp/avb-pkmd.bin
-          cmp .tmp/avb-pkmd.bin ../ota/avb_pkmd.bin
-          zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
+          [[ "$APATCH_MANAGER_SHA256" == "$MANAGER_SHA" ]]
+          echo "$MANAGER_SHA  .tmp/apatch-manager.apk" | sha256sum -c -
+          asset="blazer-$OTA_VERSION-$APATCH_VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
+          mv "$zip" "$PATCHED_DIR/$asset"
+          zip="$PATCHED_DIR/$asset"
           .tmp/avbroot ota verify --input "$zip" --cert-ota "$CERT_OTA" --public-key-avb .tmp/avb-pkmd.bin
           ./custota-tool gen-csig -i "$zip" --key "$KEY_OTA" --cert "$CERT_OTA" --passphrase-env-var PASSPHRASE_OTA
           ./custota-tool show-csig -i "$zip.csig" -c "$CERT_OTA" -r >/dev/null
           ./custota-tool gen-update-info -f "$PATCHED_DIR/blazer.json" -l "https://github.com/$GITHUB_REPO/releases/download/custota-apatch/${zip##*/}"
-          jq -n --arg version "$OTA_VERSION" --arg builder "$DAVID_COMMIT" \
+          jq -n --arg asset "$asset" --arg manager "$MANAGER_SHA" --arg version "$OTA_VERSION" --arg builder "$DAVID_COMMIT" \
             --arg upstream_digest "$DAVID_DIGEST" --arg profile "$LOCAL_PROFILE" \
             --arg apatch "$APATCH_VERSION" --arg kernelpatch "$KERNELPATCH_COMMIT" \
             --arg sha256 "$(sha256sum "$zip" | cut -d' ' -f1)" \
             --slurpfile bbr .tmp/private-bbr/BBR-PROFILE.json \
             '{version:$version,builder:$builder,upstream_digest:$upstream_digest,profile:$profile,
-              apatch:$apatch,kernelpatch:$kernelpatch,sha256:$sha256,
+              asset:$asset,manager_sha256:$manager,apatch:$apatch,kernelpatch:$kernelpatch,sha256:$sha256,
               kpm:"selinux_magisk_access_filter",bbr:$bbr[0]}' > "$PATCHED_DIR/blazer-build.json"
       - name: Attach verified test OTA
         if: env.PUBLISH != 'true'
@@ -218,13 +265,16 @@ jobs:
           set -euo pipefail
           source rooted-ota.blazer.sh
           CERT_OTA=.tmp/ota.crt
-          POTENTIAL_ASSETS[apatch]="$DEVICE_ID-ota_update-$OTA_VERSION.zip"
+          POTENTIAL_ASSETS[apatch]=$(jq -er .asset "$PATCHED_DIR/blazer-build.json")
           verifyReleaseCandidate "$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
           (cd "$PATCHED_DIR" && sha256sum "${POTENTIAL_ASSETS[apatch]}" > "${POTENTIAL_ASSETS[apatch]}.sha256")
           gh release view custota-apatch -R "$GITHUB_REPO" >/dev/null 2>&1 ||
             gh release create custota-apatch -R "$GITHUB_REPO" --latest=false --title 'Blazer APatch + Custota' --notes 'Signed full updates for blazer with Custota 6.12.'
           zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
-          gh release upload custota-apatch "$zip" "$zip.csig" "$zip.sha256" "$PATCHED_DIR/blazer.json" -R "$GITHUB_REPO" --clobber
+          gh release upload custota-apatch "$zip" "$zip.csig" "$zip.sha256" -R "$GITHUB_REPO"
+          checksum=$(jq -er .sha256 "$PATCHED_DIR/blazer-build.json")
+          gh api "repos/$GITHUB_REPO/releases/tags/custota-apatch" | jq -e --arg f "${zip##*/}" --arg h "sha256:$checksum" 'any(.assets[]; .name==$f and .digest==$h and .state=="uploaded")'
+          gh release upload custota-apatch "$PATCHED_DIR/blazer.json" -R "$GITHUB_REPO" --clobber
           endpoint="repos/$GITHUB_REPO/contents/apatch/blazer.json"
           old=$(gh api "$endpoint?ref=gh-pages" --jq .sha)
           gh api -X PUT "$endpoint" -f branch=gh-pages -f sha="$old" -f message="Update Custota for blazer $OTA_VERSION" -f content="$(base64 -w0 "$PATCHED_DIR/blazer.json")"
