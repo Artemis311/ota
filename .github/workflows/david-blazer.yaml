@@ -200,12 +200,90 @@ jobs:
           set -euo pipefail
           source rooted-ota.blazer.sh
           mkdir -p .tmp
+          echo "Checking APatch $APATCH_VERSION"
           resolveAPatchRelease
+          echo "Resolved manager $APATCH_MANAGER_SHA256"
           [[ "$APATCH_MANAGER_SHA256" == "$MANAGER_SHA" ]]
           downloadVerifiedFile .tmp/apatch-manager.apk "$APATCH_MANAGER_URL" "$MANAGER_SHA"
+          echo "$MANAGER_SHA  .tmp/apatch-manager.apk" | sha256sum -c -
           sdk=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          "$sdk/apksigner" verify --print-certs .tmp/apatch-manager.apk > manager-cert.txt
-          grep -Fx 'Signer #1 certificate SHA-256 digest: d71dadc0ca07bdf594383bfb2a445134a07339f12a27044a1b326981acf5f319' manager-cert.txt
+          "$sdk/apksigner" verify --print-certs .tmp/apatch-manager.apk | tee manager-cert.txt
+          grep -E '^Signer #1 certificate SHA-256 digest: d71dadc0ca07bdf594383bfb2a445134a07339f12a27044a1b326981acf5f319
+          "$sdk/aapt2" dump badging .tmp/apatch-manager.apk > manager-info.txt
+          head -1 manager-info.txt
+          grep -F "package: name='me.bmax.apatch' versionCode='$APATCH_VERSION'" manager-info.txt
+          openssl pkey -in "$KEY_AVB" -passin env:PASSPHRASE_AVB -pubout -out .tmp/avb-public.pem
+          .tmp/avbroot key encode-avb --public-key .tmp/avb-public.pem -o .tmp/avb-pkmd.bin
+          cmp .tmp/avb-pkmd.bin ../ota/avb_pkmd.bin
+          zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
+      - name: Build and verify with the Artemis311 signing keys
+        env:
+          KEY_AVB_BASE64: ${{ secrets.KEY_AVB_BASE64 }}
+          KEY_OTA_BASE64: ${{ secrets.KEY_OTA_BASE64 }}
+          CERT_OTA_BASE64: ${{ secrets.CERT_OTA_BASE64 }}
+          PASSPHRASE_AVB: ${{ secrets.PASSPHRASE_AVB }}
+          PASSPHRASE_OTA: ${{ secrets.PASSPHRASE_OTA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f -- .tmp/avb.key .tmp/ota.key' EXIT
+          source rooted-ota.blazer.sh
+          checkMandatoryVariable KEY_AVB_BASE64 KEY_OTA_BASE64 CERT_OTA_BASE64 PASSPHRASE_AVB PASSPHRASE_OTA
+          createRootedOta
+          [[ "$APATCH_MANAGER_SHA256" == "$MANAGER_SHA" ]]
+          echo "$MANAGER_SHA  .tmp/apatch-manager.apk" | sha256sum -c -
+          asset="blazer-$OTA_VERSION-$APATCH_VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
+          mv "$zip" "$PATCHED_DIR/$asset"
+          zip="$PATCHED_DIR/$asset"
+          .tmp/avbroot ota verify --input "$zip" --cert-ota "$CERT_OTA" --public-key-avb .tmp/avb-pkmd.bin
+          ./custota-tool gen-csig -i "$zip" --key "$KEY_OTA" --cert "$CERT_OTA" --passphrase-env-var PASSPHRASE_OTA
+          ./custota-tool show-csig -i "$zip.csig" -c "$CERT_OTA" -r >/dev/null
+          ./custota-tool gen-update-info -f "$PATCHED_DIR/blazer.json" -l "https://github.com/$GITHUB_REPO/releases/download/custota-apatch/${zip##*/}"
+          jq -n --arg asset "$asset" --arg manager "$MANAGER_SHA" --arg version "$OTA_VERSION" --arg builder "$DAVID_COMMIT" \
+            --arg upstream_digest "$DAVID_DIGEST" --arg profile "$LOCAL_PROFILE" \
+            --arg apatch "$APATCH_VERSION" --arg kernelpatch "$KERNELPATCH_COMMIT" \
+            --arg sha256 "$(sha256sum "$zip" | cut -d' ' -f1)" \
+            --slurpfile bbr .tmp/private-bbr/BBR-PROFILE.json \
+            '{version:$version,builder:$builder,upstream_digest:$upstream_digest,profile:$profile,
+              asset:$asset,manager_sha256:$manager,apatch:$apatch,kernelpatch:$kernelpatch,sha256:$sha256,
+              kpm:"selinux_magisk_access_filter",bbr:$bbr[0]}' > "$PATCHED_DIR/blazer-build.json"
+      - name: Attach verified test OTA
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blazer-apatch-${{ needs.plan.outputs.version }}
+          path: |
+            builder/.tmp/patched/*.zip*
+            builder/.tmp/patched/blazer.json
+            builder/.tmp/patched/blazer-build.json
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Publish verified Custota release and update the APatch channel
+        if: env.PUBLISH == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source rooted-ota.blazer.sh
+          CERT_OTA=.tmp/ota.crt
+          POTENTIAL_ASSETS[apatch]=$(jq -er .asset "$PATCHED_DIR/blazer-build.json")
+          verifyReleaseCandidate "$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
+          (cd "$PATCHED_DIR" && sha256sum "${POTENTIAL_ASSETS[apatch]}" > "${POTENTIAL_ASSETS[apatch]}.sha256")
+          gh release view custota-apatch -R "$GITHUB_REPO" >/dev/null 2>&1 ||
+            gh release create custota-apatch -R "$GITHUB_REPO" --latest=false --title 'Blazer APatch + Custota' --notes 'Signed full updates for blazer with Custota 6.12.'
+          zip="$PATCHED_DIR/${POTENTIAL_ASSETS[apatch]}"
+          gh release upload custota-apatch "$zip" "$zip.csig" "$zip.sha256" -R "$GITHUB_REPO"
+          checksum=$(jq -er .sha256 "$PATCHED_DIR/blazer-build.json")
+          gh api "repos/$GITHUB_REPO/releases/tags/custota-apatch" | jq -e --arg f "${zip##*/}" --arg h "sha256:$checksum" 'any(.assets[]; .name==$f and .digest==$h and .state=="uploaded")'
+          gh release upload custota-apatch "$PATCHED_DIR/blazer.json" -R "$GITHUB_REPO" --clobber
+          endpoint="repos/$GITHUB_REPO/contents/apatch/blazer.json"
+          old=$(gh api "$endpoint?ref=gh-pages" --jq .sha)
+          gh api -X PUT "$endpoint" -f branch=gh-pages -f sha="$old" -f message="Update Custota for blazer $OTA_VERSION" -f content="$(base64 -w0 "$PATCHED_DIR/blazer.json")"
+          gh release upload custota-apatch "$PATCHED_DIR/blazer-build.json" -R "$GITHUB_REPO" --clobber
+ manager-cert.txt
           "$sdk/aapt2" dump badging .tmp/apatch-manager.apk > manager-info.txt
           grep -F "package: name='me.bmax.apatch' versionCode='$APATCH_VERSION'" manager-info.txt
           openssl pkey -in "$KEY_AVB" -passin env:PASSPHRASE_AVB -pubout -out .tmp/avb-public.pem
