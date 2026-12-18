@@ -1,7 +1,7 @@
 {
   "version": 2,
   "full": {
-    "location_ota": "https://github.com/Artemis311/ota/releases/download/custota-apatch/blazer-ota_update-2026121601.zip",
-    "location_csig": "https://github.com/Artemis311/ota/releases/download/custota-apatch/blazer-ota_update-2026121601.zip.csig"
+    "location_ota": "https://github.com/Artemis311/ota/releases/download/custota-apatch/blazer-2026121601-11307-50321530866-1.zip",
+    "location_csig": "https://github.com/Artemis311/ota/releases/download/custota-apatch/blazer-2026121601-11307-50321530866-1.zip.csig"
   }
 }
